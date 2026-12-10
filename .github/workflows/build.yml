@@ -21,7 +21,7 @@ jobs:
           - name: Windows
             os: windows-latest
           - name: macOS-Universal
-            os: macos-14            # Apple Silicon runner, builds arm64 + x86_64
+            os: macos-latest        # Apple Silicon runner, builds arm64 + x86_64
           - name: Linux
             os: ubuntu-22.04
 
@@ -44,7 +44,7 @@ jobs:
 
       - name: Configure (Windows)
         if: runner.os == 'Windows'
-        run: cmake -B build -G "Visual Studio 17 2022" -A x64
+        run: cmake -B build -A x64   # newest installed Visual Studio
 
       - name: Configure (macOS Universal - Apple Silicon + Intel)
         if: runner.os == 'macOS'

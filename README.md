@@ -52,7 +52,7 @@ Potrebno: **CMake 3.22+** i kompajler (Windows: Visual Studio 2022 sa „Desktop
 
 **Windows**
 ```
-cmake -B build -G "Visual Studio 17 2022"
+cmake -B build -A x64
 cmake --build build --config Release
 ```
 Plugin: `build\Prostor_artefacts\Release\VST3\PROSTOR.vst3` → kopiraj u `C:\Program Files\Common Files\VST3\`
