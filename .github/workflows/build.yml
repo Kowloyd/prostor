@@ -71,6 +71,24 @@ jobs:
           cp README.md "$OUT/"
           cp packaging/INSTALL-${{ runner.os }}.txt "$OUT/INSTALL.txt"
 
+      - name: Build Windows installer (Inno Setup)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          if (!(Test-Path $iscc)) { choco install innosetup -y --no-progress }
+          $src = Join-Path $PWD "dist\PROSTOR-Windows"
+          & $iscc "/DSrcDir=$src" "/DOutDir=$src" "packaging\windows\prostor.iss"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Get-Item "$src\PROSTOR-Setup-Windows.exe"
+
+      - name: Upload Windows installer
+        if: runner.os == 'Windows'
+        uses: actions/upload-artifact@v4
+        with:
+          name: PROSTOR-Windows-Installer
+          path: dist/PROSTOR-Windows/PROSTOR-Setup-Windows.exe
+
       - name: Sign (ad-hoc) and verify universal binaries (macOS)
         if: runner.os == 'macOS'
         run: |
