@@ -21,7 +21,7 @@ jobs:
           - name: Windows
             os: windows-latest
           - name: macOS-Universal
-            os: macos-latest        # Apple Silicon runner, builds arm64 + x86_64
+            os: macos-15-intel      # Intel runner; Xcode builds Universal (arm64 + x86_64)
           - name: Linux
             os: ubuntu-22.04
 
