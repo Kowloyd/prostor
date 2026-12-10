@@ -1,0 +1,4 @@
+build/
+dist/
+*.wav
+tests/engine_test
