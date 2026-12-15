@@ -1,5 +1,0 @@
-PROSTOR? - Linux (x86_64)
-
-VST3:  kopiraj PROSTOR.vst3 u  ~/.vst3/   (napravi folder ako ne postoji)
-       Radi u Reaperu, Bitwigu, Ardouru, Carla...
-Standalone: ./PROSTOR-Standalone  (ALSA ili JACK)

@@ -1,0 +1,63 @@
+# Publishes a GitHub Release with the installation packages.
+# Start it on GitHub: Actions -> release -> Run workflow (enter the version, e.g. v1.1.0).
+# It also runs when a version tag (v*) is pushed.
+# It does not rebuild: it takes the Windows / macOS / Linux packages from the most
+# recent build run that produced all of them, and attaches them as release files.
+name: release
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Version tag to create, e.g. v1.1.0"
+        required: true
+        default: "v1.1.0"
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: write
+  actions: read
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+      REPO: ${{ github.repository }}
+      TAG: ${{ github.event.inputs.version || github.ref_name }}
+    steps:
+      - name: Find the latest build run with Windows and macOS packages
+        run: |
+          for id in $(gh api "repos/$REPO/actions/workflows/build.yml/runs?per_page=30" --jq '.workflow_runs[].id'); do
+            names=$(gh api "repos/$REPO/actions/runs/$id/artifacts" --jq '[.artifacts[] | select(.expired == false) | .name] | join(" ")')
+            if echo "$names" | grep -q "PROSTOR-Windows" && echo "$names" | grep -q "PROSTOR-macOS"; then
+              echo "RUN_ID=$id" >> "$GITHUB_ENV"; echo "using build run $id: $names"; exit 0
+            fi
+          done
+          echo "::error::no build run with Windows and macOS packages found"; exit 1
+
+      - name: Download packages
+        run: gh run download "$RUN_ID" --repo "$REPO" --dir pkg
+
+      - name: Make release files
+        run: |
+          cd pkg
+          ver="${TAG#v}"
+          mac=$(ls -d PROSTOR-macOS* | head -1)
+          # artifacts lose file modes: restore the executable bits of the macOS binaries
+          find "$mac" -path '*/Contents/MacOS/*' -type f -exec chmod 755 {} +
+          (cd "$mac" && zip -qry "../../PROSTOR-$ver-macOS.zip" .)
+          (cd PROSTOR-Windows && zip -qr "../../PROSTOR-$ver-Windows.zip" .)
+          if [ -f PROSTOR-Windows-Installer/PROSTOR-Setup-Windows.exe ]; then
+            cp PROSTOR-Windows-Installer/PROSTOR-Setup-Windows.exe "../PROSTOR-$ver-Setup-Windows.exe"
+          fi
+          if [ -d PROSTOR-Linux ]; then
+            (cd PROSTOR-Linux && chmod 755 PROSTOR 2>/dev/null; find . -path '*x86_64-linux*' -type f -exec chmod 755 {} + ; zip -qry "../../PROSTOR-$ver-Linux.zip" .)
+          fi
+          cd .. && ls -la PROSTOR-*
+
+      - name: Publish release
+        run: |
+          gh release create "$TAG" PROSTOR-*.zip PROSTOR-*.exe --repo "$REPO" --target "$GITHUB_SHA" --title "PROSTOR? $TAG" \
+            --notes "Installation packages: macOS (universal, Apple Silicon M1-M5 + Intel: VST3, AU, AU MIDI, Standalone), Windows (installer + zip) and Linux. Instructions: INSTALL.md inside each zip. Built and validated by build run $RUN_ID (DSP + plugin tests, pluginval strictness 10, auval)."

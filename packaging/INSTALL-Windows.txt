@@ -1,7 +1,0 @@
-PROSTOR? - Windows (64-bit)
-
-VST3:   kopiraj PROSTOR.vst3 u  C:\Program Files\Common Files\VST3\
-        zatim u DAW-u pokreni "Rescan plugins".
-Standalone: PROSTOR.exe radi bez DAW-a (izaberi audio interfejs u Options).
-
-Ako Windows SmartScreen upozori ("unknown publisher"): More info -> Run anyway.

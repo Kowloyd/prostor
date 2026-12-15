@@ -16,6 +16,7 @@
 #include <cmath>
 #include <cstdint>
 #include <algorithm>
+#include "WetFilters.h"
 
 namespace prostor
 {
@@ -186,6 +187,9 @@ public:
             rnd[i].setRate (rateHz * (0.7f + 0.09f * (float) i), fs);
     }
 
+    /** Infinite-sustain level control: < 1 lets an over-full infinite tail sink slowly. */
+    void setHoldTrim (float t) { holdTrim = t; }
+
     /** decayBlend: 1 = long decay, 0 = short (gate closed).
         hold: 0..1 infinite amount (lossless loop, damping bypassed). */
     void process (float inL, float inR, float& outL, float& outR, float decayBlend, float hold)
@@ -219,7 +223,7 @@ public:
             const float filtered = hp[i].process (lp[i].process (x[i]));
             const float y = filtered + (x[i] - filtered) * hold;
             const float g = gShort[i] + (gLong[i] - gShort[i]) * decayBlend;
-            x[i] = y * (g + (1.0f - g) * hold);
+            x[i] = y * (g + (1.0f - g) * hold) * (1.0f - hold * (1.0f - holdTrim));
         }
 
         hadamard (x);
@@ -252,7 +256,7 @@ private:
     OnePoleLP lp[N];
     OnePoleHP hp[N];
     SmoothRandom rnd[N];
-    float lfoPhase[N] {}, lfoInc = 0.0f, modDepth = 0.0f;
+    float lfoPhase[N] {}, lfoInc = 0.0f, modDepth = 0.0f, holdTrim = 1.0f;
     int modType = 0;
 };
 
@@ -288,6 +292,7 @@ public:
     }
 
     void seed (uint32_t s) { wobble.rng.seed (s); }
+    void setHoldTrim (float t) { holdTrim = t; }
 
     float process (float in, float hold)
     {
@@ -304,7 +309,7 @@ public:
         }
         const float filtered = hp.process (lp.process (v));
         const float out = filtered + (v - filtered) * hold;
-        const float gg = g + (1.0f - g) * hold;
+        const float gg = (g + (1.0f - g) * hold) * (1.0f - hold * (1.0f - holdTrim));
         loop.push (safety (in + out * gg));
         return out;
     }
@@ -312,7 +317,7 @@ public:
 private:
     struct Stage { std::vector<float> xh, yh; int idx = 0; };
     static constexpr float kA = 0.62f;
-    float fs = 48000.0f, loopLen = 1000.0f, g = 0.5f;
+    float fs = 48000.0f, loopLen = 1000.0f, g = 0.5f, holdTrim = 1.0f;
     int K = 4;
     DelayLine loop;
     std::array<Stage, kStages> stages;
@@ -473,18 +478,25 @@ private:
 class StereoDelay
 {
 public:
+    static constexpr float kMaxDelaySeconds = 4.1f;
+
     void prepare (float sampleRate)
     {
         fs = sampleRate;
-        l.setMaxSize ((int) (2.1f * fs));
-        r.setMaxSize ((int) (2.1f * fs));
+        l.setMaxSize ((int) (kMaxDelaySeconds * 1.02f * fs) + 64);   // room for synced 1/1 at 60 BPM
+        r.setMaxSize ((int) (kMaxDelaySeconds * 1.02f * fs) + 64);
         for (auto* f : { &lpL, &lpR }) f->setCutoff (6500.0f, fs);
         for (auto* f : { &hpL, &hpR }) f->setCutoff (70.0f, fs);
         smoothCoef = 1.0f - std::exp (-1.0f / (0.12f * fs));
         clear();
     }
     void clear() { l.clear(); r.clear(); lpL.reset(); lpR.reset(); hpL.reset(); hpR.reset(); }
-    void setTime (float ms, bool snap) { target = std::max (4.0f, ms * 0.001f * fs); if (snap) cur = target; }
+    void setHoldTrim (float t) { holdTrim = t; }
+    void setTime (float ms, bool snap)
+    {
+        target = std::min (std::max (4.0f, ms * 0.001f * fs), (kMaxDelaySeconds - 0.02f) * fs);
+        if (snap) cur = target;
+    }
 
     void process (float inL, float inR, float& outL, float& outR, float fb, float hold)
     {
@@ -492,7 +504,7 @@ public:
         const float dl = l.tapFrac (cur);
         const float dr = r.tapFrac (cur * 1.0137f);   // slight stereo offset
         outL = dl; outR = dr;
-        const float f = fb + (1.0f - fb) * hold;
+        const float f = (fb + (1.0f - fb) * hold) * (1.0f - hold * (1.0f - holdTrim));
         float fL = hpL.process (lpL.process (dl));
         float fR = hpR.process (lpR.process (dr));
         fL += (dl - fL) * hold;
@@ -502,7 +514,7 @@ public:
     }
 
 private:
-    float fs = 48000.0f, target = 1000.0f, cur = 1000.0f, smoothCoef = 0.001f;
+    float fs = 48000.0f, target = 1000.0f, cur = 1000.0f, smoothCoef = 0.001f, holdTrim = 1.0f;
     DelayLine l, r;
     OnePoleLP lpL, lpR;
     OnePoleHP hpL, hpR;
@@ -542,7 +554,12 @@ struct Params
     bool  infinite   = false;
     bool  bypass     = false;
     bool  trails     = true;
+    float loCutHz    = 20.0f;     // 20 = off   (wet signal high-pass)
+    float hiCutHz    = 20000.0f;  // 20000 = off (wet signal low-pass)
+    bool  stereo     = true;      // false = mono: (L+R)/2 in, identical L/R out
 };
+
+constexpr float kMaxDelayMs = 4000.0f;
 
 //==============================================================================
 class Engine
@@ -576,6 +593,8 @@ public:
             for (auto& ap : diff[c]) ap.prepare ((int) (0.012f * fs) + 8);
 
         wetHpL.setCutoff (22.0f, fs); wetHpR.setCutoff (22.0f, fs);
+        wetFilters.prepare (fs);
+        monoSm.setTime (0.03f, fs);
         springInLp.setCutoff (5200.0f, fs); springInHp.setCutoff (110.0f, fs);
 
         dryGain.setTime (0.02f, fs);  wetGain.setTime (0.02f, fs);
@@ -587,6 +606,7 @@ public:
 
         modeFade.snap (1.0f);
         dynGain.snap (1.0f);
+        monoSm.snap (params.stereo ? 0.0f : 1.0f);
         applyMode (params.mode, true);
         updateBlockParams (true);
         reset();
@@ -600,7 +620,10 @@ public:
         preL.clear(); preR.clear();
         for (int c = 0; c < 2; ++c) for (auto& ap : diff[c]) ap.clear();
         wetHpL.reset(); wetHpR.reset(); springInLp.reset(); springInHp.reset();
+        wetFilters.setCutoffs (params.loCutHz, params.hiCutHz);
+        wetFilters.reset();
         env = 0.0f; gateEnv = 0.0f; gateHold = 0; trem = 0.0f;
+        wetEnv = 0.0f; limGain = 1.0f;
         grainFbL = grainFbR = 0.0f;
     }
 
@@ -622,13 +645,18 @@ public:
                     applyMode (pendingMode, false);
                     pendingMode = -1;
                     clearWetState();
-                    updateBlockParams (true);
+                    updateBlockParams (true, false);   // new algorithm starts settled; mix/bypass fades continue
                     modeFade.t = 1.0f;
                 }
             }
 
-            const float inL = L[s], inR = R[s];
             const float byp = bypassSm.next();
+            // MONO: (L+R)/2 feeds everything (cross-faded; never while bypassed,
+            // so bypass always returns the untouched input)
+            const float mono = monoSm.next() * (1.0f - byp);
+            const float midIn = 0.5f * (L[s] + R[s]);
+            const float inL = L[s] + mono * (midIn - L[s]);
+            const float inR = R[s] + mono * (midIn - R[s]);
             const float hold = holdSm.next();
             const float mute = inputMute.next();
             const float fxInL = inL * (1.0f - byp) * mute;
@@ -724,6 +752,13 @@ public:
             float wR = rR * revGain.v      + yR * dlyGain.v;
             wL = wetHpL.process (wL);
             wR = wetHpR.process (wR);
+            wetFilters.process (wL, wR);   // LO CUT / HI CUT
+
+            // MONO: wet collapsed to the centre; 1/sqrt2 keeps the loudness of the
+            // (decorrelated) reverb tail equal to stereo
+            const float wMid = (wL + wR) * monoWetGain;
+            wL += mono * (wMid - wL);
+            wR += mono * (wMid - wR);
 
             const float lvl = std::max (std::abs (inL), std::abs (inR));
             env += (lvl > env ? envAtt : envRel) * (lvl - env);
@@ -737,6 +772,15 @@ public:
 
             const float trailMul = trails ? 1.0f : (1.0f - byp);
             const float wg = wetGain.next() * dg * trailMul;
+
+            // output safety: wet level follower (drives the infinite-sustain level control)
+            // and a stereo-linked peak limiter at -1 dBFS on the wet signal as heard
+            const float wPeak = std::max (std::abs (wL), std::abs (wR));
+            wetEnv = std::max (wPeak, wetEnv * wetEnvRel);
+            const float heard = wPeak * wg;
+            const float limTarget = heard > kWetCeiling ? kWetCeiling / heard : 1.0f;
+            limGain = limTarget < limGain ? limTarget : limGain + (limTarget - limGain) * limRel;
+            wL *= limGain; wR *= limGain;
             const float dry = dryGain.next();
             const float dryMul = dry + (1.0f - dry) * byp;
 
@@ -802,6 +846,11 @@ private:
         // loudness calibration per algorithm (measured with pink-ish noise bursts)
         static const float wetCal[NumModes] = { 1.10f, 1.11f, 0.87f, 0.83f, 1.90f, 0.94f, 1.51f, 1.19f };
         modeWet = wetCal[mode];
+
+        // MONO collapse gain per algorithm: 1/sqrt2 for decorrelated tails, trimmed by
+        // measurement so MONO and STEREO are equally loud (+-0.3 dB, mono guitar)
+        static const float monoCal[NumModes] = { 0.9797f, 0.8613f, 0.8714f, 0.8120f, 0.9547f, 0.8303f, 0.7585f, 0.9981f };
+        monoWetGain = 0.70710678f * monoCal[mode];
     }
 
     void clearWetState()
@@ -814,7 +863,7 @@ private:
         gateHold = 0; gateEnv = 0.0f; gateSm.snap (0.0f);
     }
 
-    void updateBlockParams (bool snap)
+    void updateBlockParams (bool snap, bool snapMix = true)
     {
         const Params& p = params;
 
@@ -877,7 +926,7 @@ private:
 
         // pre-delay, delay, mixing
         preSm.t = std::min (500.0f, std::max (0.0f, p.preMs)) * 0.001f * fs;
-        delay.setTime (std::min (2000.0f, std::max (10.0f, p.delayMs)), snap);
+        delay.setTime (std::min (kMaxDelayMs, std::max (10.0f, p.delayMs)), snap && snapMix);
         feedback = std::min (0.98f, std::max (0.0f, p.feedback));
 
         const float b = clamp01 (p.blend);
@@ -887,7 +936,16 @@ private:
         revGain.t = std::min (1.0f, 2.0f * (1.0f - bal));
         dlyGain.t = std::min (1.0f, 2.0f * bal) * 0.8f;
 
+        // infinite sustain keeps layering new notes on a lossless loop: when the tail gets
+        // too full, let it sink gently (about -1 dB per second) instead of saturating
+        const float trim = wetEnv > 0.5f ? 0.9985f : 1.0f;
+        fdn.setHoldTrim (trim);
+        delay.setHoldTrim (trim);
+        for (int i = 0; i < 2; ++i) { springL[i].setHoldTrim (trim); springR[i].setHoldTrim (trim); }
+
         bypassSm.t = p.bypass ? 1.0f : 0.0f;
+        monoSm.t = p.stereo ? 0.0f : 1.0f;
+        wetFilters.setCutoffs (p.loCutHz, p.hiCutHz);
         trails = p.trails;
         holdSm.t = p.infinite ? 1.0f : 0.0f;
         inputMute.t = (p.infinite && p.infType == Freeze) ? 0.0f : 1.0f;
@@ -897,17 +955,21 @@ private:
         envAtt = 1.0f - std::exp (-1.0f / (0.004f * fs));
         envRel = 1.0f - std::exp (-1.0f / (std::max (0.02f, p.recoveryMs * 0.001f) * fs));
 
+        wetEnvRel = std::exp (-1.0f / (0.3f * fs));
+        limRel    = 1.0f - std::exp (-1.0f / (0.12f * fs));
+
         gateOpenLevel = dbToGain (-48.0f);
         gateRel  = std::exp (-1.0f / (0.03f * fs));
         gateAtt  = 1.0f - std::exp (-1.0f / (0.001f * fs));
         gateRelC = 1.0f - std::exp (-1.0f / (0.018f * fs));
 
-        if (snap)
+        if (snap && snapMix)
         {
             dryGain.snap (dryGain.t); wetGain.snap (wetGain.t);
             revGain.snap (revGain.t); dlyGain.snap (dlyGain.t);
             bypassSm.snap (bypassSm.t); holdSm.snap (holdSm.t);
             inputMute.snap (inputMute.t); preSm.snap (preSm.t);
+            monoSm.snap (monoSm.t);
         }
     }
 
@@ -926,12 +988,13 @@ private:
     int numDiff = 0;
     ErTap erTap[8] {};
     int numEr = 0;
-    float erLevel = 0.0f, extraPre = 0.0f, modeWet = 1.0f;
+    float erLevel = 0.0f, extraPre = 0.0f, modeWet = 1.0f, monoWetGain = 0.70710678f;
 
     OnePoleHP wetHpL, wetHpR, springInHp;
+    WetFilters wetFilters;
     OnePoleLP springInLp;
 
-    Smoother dryGain, wetGain, revGain, dlyGain, bypassSm, holdSm, inputMute, gateSm, dynGain, modeFade, preSm;
+    Smoother dryGain, wetGain, revGain, dlyGain, bypassSm, holdSm, inputMute, gateSm, dynGain, modeFade, preSm, monoSm;
 
     float decayS = 0.5f, hiS = 0.6f, loS = 0.7f, modS = 0.3f, rateS = 0.4f;
     float feedback = 0.3f, washAmount = 0.0f, tremDepth = 0.0f, tremInc = 0.0f, trem = 0.0f;
@@ -941,6 +1004,8 @@ private:
     float gateEnv = 0.0f, gateOpenLevel = 0.004f, gateRel = 0.999f, gateAtt = 0.1f, gateRelC = 0.01f;
     int gateHold = 0, gateHoldSamples = 10000;
     float grainFbL = 0.0f, grainFbR = 0.0f;
+    static constexpr float kWetCeiling = 0.891f;   // -1 dBFS
+    float wetEnv = 0.0f, wetEnvRel = 0.9999f, limGain = 1.0f, limRel = 0.0002f;
 };
 
 } // namespace prostor

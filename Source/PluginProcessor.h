@@ -2,7 +2,12 @@
 
 #include <juce_audio_processors/juce_audio_processors.h>
 #include "dsp/ProstorEngine.h"
-#include "MidiLearn.h"
+#include "MidiControl.h"
+#include "Presets.h"
+
+#ifndef PROSTOR_SIDECHAIN_INPUT
+ #define PROSTOR_SIDECHAIN_INPUT 0
+#endif
 
 namespace IDs
 {
@@ -24,13 +29,29 @@ namespace IDs
     inline const juce::String infinite { "infinite" };
     inline const juce::String bypass   { "bypass" };
     inline const juce::String trails   { "trails" };
+    // v1.1
+    inline const juce::String sync     { "sync" };
+    inline const juce::String division { "division" };
+    inline const juce::String stereo   { "stereo" };
+    inline const juce::String loCut    { "locut" };
+    inline const juce::String hiCut    { "hicut" };
 }
 
-class ProstorProcessor : public juce::AudioProcessor,
-                         private juce::Timer
+struct Choices
+{
+    static const juce::StringArray& modes();
+    static const juce::StringArray& divisions();
+    static double divisionInQuarters (int index);
+};
+
+//==============================================================================
+class ProstorProcessor : public juce::AudioProcessor, private juce::Timer
 {
 public:
-    ProstorProcessor();
+    /** withSidechain: adds a side-chain input. Used by the "PROSTOR? MIDI" Audio Unit,
+        which Logic loads as a MIDI-controlled effect on an instrument track and feeds
+        the guitar through its Side Chain menu. Main and side-chain inputs are summed. */
+    explicit ProstorProcessor (bool withSidechain = PROSTOR_SIDECHAIN_INPUT);
     ~ProstorProcessor() override;
 
     void prepareToPlay (double sampleRate, int samplesPerBlock) override;
@@ -44,12 +65,13 @@ public:
 
     const juce::String getName() const override { return "PROSTOR?"; }
     bool acceptsMidi() const override  { return true; }
-    bool producesMidi() const override { return false; }
+    bool producesMidi() const override { return true; }
     bool isMidiEffect() const override { return false; }
-    double getTailLengthSeconds() const override { return 12.0; }
+    double getTailLengthSeconds() const override { return 20.0; }
 
+    // host program list = the 20 factory presets (user presets live in the GUI browser)
     int getNumPrograms() override;
-    int getCurrentProgram() override { return currentProgram; }
+    int getCurrentProgram() override;
     void setCurrentProgram (int index) override;
     const juce::String getProgramName (int index) override;
     void changeProgramName (int, const juce::String&) override {}
@@ -57,27 +79,69 @@ public:
     void getStateInformation (juce::MemoryBlock& destData) override;
     void setStateInformation (const void* data, int sizeInBytes) override;
 
-    juce::AudioProcessorParameter* getBypassParameter() const override { return bypassParam; }
-
-    juce::AudioProcessorValueTreeState apvts;
-    MidiLearn midiLearn;
+    juce::AudioProcessorParameter* getBypassParameter() const override;
 
     static juce::AudioProcessorValueTreeState::ParameterLayout createLayout();
 
+    /** Parameters that can be MIDI-learned, in a fixed order (index = MIDI slot). */
+    static const juce::StringArray& learnableIDs();
+    int learnIndexOf (const juce::String& paramID) const { return learnableIDs().indexOf (paramID); }
+
+    /** RANDOM: new sound within musically useful, safe ranges (message thread). */
+    void randomise (juce::Random& rng);
+    void randomise() { juce::Random r; randomise (r); }
+
+    juce::AudioProcessorValueTreeState apvts;
+    MidiControl midi;
+    std::unique_ptr<PresetManager> presets;
+
+    // GUI zoom (0.5 .. 1.5), remembered per project and as the default for new instances
+    std::atomic<float> zoom { 1.0f };
+    void setZoom (float z);
+
+    /** Global settings (zoom, MIDI map, MIDI options) shared by all instances. */
+    void saveGlobalSettings();
+
+    /** Loads a preset requested by MIDI Program Change (message thread; called by the timer). */
+    void handlePendingProgramChange();
+
+    std::atomic<double> hostBpm { 120.0 };
+    std::atomic<float>  delayMsNow { 380.0f };   // for the GUI read-out when synced
+
 private:
+    static BusesProperties makeBuses (bool withSidechain);
+    float currentDelayMs();
+    void handleMidi (juce::MidiBuffer&);
+    void setParamFromMidi (int index, float normalised);
     void timerCallback() override;
+    static juce::File globalSettingsFile();
+    void loadGlobalSettings();
+
+    std::array<juce::RangedAudioParameter*, MidiControl::maxParams> learnParams {};
+    std::array<bool, MidiControl::maxParams> movedByMidi {};
+public:
+    std::atomic<bool> resetMidiFeedback { false };   // set by the message thread, consumed by the audio thread
+private:
+    std::atomic<int> pendingProgram { -1 };
+    int lastProgramSent = -1;
+    juce::MidiBuffer midiOut;
+    double currentSampleRate = 48000.0;
+    double lastBpm = 120.0;
 
     prostor::Engine engine;
-    juce::AudioBuffer<float> scratch;
-    juce::AudioProcessorParameter* bypassParam = nullptr;
-    int currentProgram = 0;
+    juce::AudioBuffer<float> work;
 
-    std::atomic<float>* pMode = nullptr; std::atomic<float>* pBlend = nullptr; std::atomic<float>* pPre = nullptr;
-    std::atomic<float>* pDecay = nullptr; std::atomic<float>* pHi = nullptr; std::atomic<float>* pLo = nullptr;
-    std::atomic<float>* pMod = nullptr; std::atomic<float>* pRate = nullptr; std::atomic<float>* pDtime = nullptr;
-    std::atomic<float>* pFdbk = nullptr; std::atomic<float>* pBal = nullptr; std::atomic<float>* pDyn = nullptr;
-    std::atomic<float>* pThresh = nullptr; std::atomic<float>* pRecov = nullptr; std::atomic<float>* pInfType = nullptr;
-    std::atomic<float>* pInfinite = nullptr; std::atomic<float>* pBypass = nullptr; std::atomic<float>* pTrails = nullptr;
+    struct Raw
+    {
+        std::atomic<float>* mode {}; std::atomic<float>* blend {}; std::atomic<float>* pre {};
+        std::atomic<float>* decay {}; std::atomic<float>* hi {}; std::atomic<float>* lo {};
+        std::atomic<float>* mod {}; std::atomic<float>* rate {}; std::atomic<float>* dtime {};
+        std::atomic<float>* fdbk {}; std::atomic<float>* bal {}; std::atomic<float>* dyn {};
+        std::atomic<float>* thresh {}; std::atomic<float>* recov {}; std::atomic<float>* inftype {};
+        std::atomic<float>* infinite {}; std::atomic<float>* bypass {}; std::atomic<float>* trails {};
+        std::atomic<float>* sync {}; std::atomic<float>* division {}; std::atomic<float>* stereo {};
+        std::atomic<float>* loCut {}; std::atomic<float>* hiCut {};
+    } raw;
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (ProstorProcessor)
 };

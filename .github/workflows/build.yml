@@ -1,120 +1,152 @@
-name: Build PROSTOR
+# Builds and validates PROSTOR? on Windows, macOS and Linux.
+# After every push: Actions -> latest run -> Artifacts (bottom of the page)
+# -> download "PROSTOR-macOS" / "PROSTOR-Windows" / "PROSTOR-Windows-Installer" / "PROSTOR-Linux".
+name: build
 
 on:
   push:
-    branches: [ main, master ]
-    tags: [ 'v*' ]
-  pull_request:
+    branches: ['**']     # version tags are handled by release.yml
   workflow_dispatch:
-
-permissions:
-  contents: write
 
 jobs:
   build:
-    name: ${{ matrix.name }}
-    runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
         include:
-          - name: Windows
-            os: windows-latest
-          - name: macOS-Universal
-            os: macos-15-intel      # Intel runner; Xcode builds Universal (arm64 + x86_64)
-          - name: Linux
-            os: ubuntu-22.04
+          - os: windows-latest
+            name: Windows
+          # Two Mac runner pools (GitHub's Mac capacity is often short).
+          # Both build the same universal plugin (Apple Silicon M1-M5 + Intel).
+          - os: macos-15
+            name: macOS
+          - os: macos-15-intel
+            name: macOS-from-Intel-runner
+          - os: ubuntu-22.04
+            name: Linux
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
 
-      - name: Install Linux dependencies
+      - name: Linux dependencies
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y libasound2-dev libjack-jackd2-dev libx11-dev libxext-dev \
-            libxrandr-dev libxinerama-dev libxcursor-dev libfreetype-dev libfontconfig1-dev \
-            libgl1-mesa-dev
+          sudo apt-get install -y libasound2-dev libjack-jackd2-dev libx11-dev libxcomposite-dev libxcursor-dev \
+            libxext-dev libxinerama-dev libxrandr-dev libxrender-dev libfreetype6-dev \
+            libfontconfig1-dev libgl1-mesa-dev xvfb
 
-      - name: Cache JUCE download
-        uses: actions/cache@v4
-        with:
-          path: build/_deps
-          key: juce-8.0.4-${{ runner.os }}
-
-      - name: Configure (Windows)
-        if: runner.os == 'Windows'
-        run: cmake -B build -A x64   # newest installed Visual Studio
-
-      - name: Configure (macOS Universal - Apple Silicon + Intel)
-        if: runner.os == 'macOS'
-        run: cmake -B build -G Xcode -DCMAKE_OSX_ARCHITECTURES="arm64;x86_64"
-
-      - name: Configure (Linux)
-        if: runner.os == 'Linux'
-        run: cmake -B build -DCMAKE_BUILD_TYPE=Release
-
-      - name: Build
-        run: cmake --build build --config Release --parallel 4
-
-      - name: Package
+      # Plugin-level tests run on Windows and Linux (the logic is platform independent);
+      # macOS is covered by the DSP tests, auval and pluginval below.
+      - name: Configure
         shell: bash
         run: |
-          A=build/Prostor_artefacts/Release
-          OUT="dist/PROSTOR-${{ matrix.name }}"
-          mkdir -p "$OUT"
-          cp -R "$A/VST3/PROSTOR.vst3" "$OUT/"
-          [ -d "$A/AU" ] && cp -R "$A/AU/PROSTOR.component" "$OUT/"
-          if [ "$RUNNER_OS" = "Windows" ]; then cp "$A/Standalone/PROSTOR.exe" "$OUT/"; fi
-          if [ "$RUNNER_OS" = "macOS" ];   then cp -R "$A/Standalone/PROSTOR.app" "$OUT/"; fi
-          if [ "$RUNNER_OS" = "Linux" ];   then cp "$A/Standalone/PROSTOR" "$OUT/PROSTOR-Standalone"; fi
-          cp README.md "$OUT/"
-          cp packaging/INSTALL-${{ runner.os }}.txt "$OUT/INSTALL.txt"
+          TESTS=ON; [ "$RUNNER_OS" = "macOS" ] && TESTS=OFF
+          cmake -B build -DCMAKE_BUILD_TYPE=Release -DPROSTOR_PLUGIN_TESTS=$TESTS
 
-      - name: Build Windows installer (Inno Setup)
+      - name: Build
+        shell: bash
+        run: |
+          set -o pipefail
+          cmake --build build --config Release --parallel 4 2>&1 | tee build.log || {
+            grep -E "error|Error|undefined" build.log | head -25 | while IFS= read -r l; do echo "::error::$l"; done
+            exit 1; }
+
+      # ---------------------------------------------------------------- tests
+      - name: DSP engine tests
+        run: ctest --test-dir build -C Release --output-on-failure
+
+      - name: Plugin tests (controls, presets, MIDI, mono/stereo, filters, sync, sample rates, RT safety, 10-min run)
+        if: runner.os != 'macOS'
+        shell: bash
+        run: |
+          T=$(find build -type f \( -name ProstorPluginTest -o -name ProstorPluginTest.exe \) | head -1)
+          if [ "$RUNNER_OS" = "Linux" ]; then xvfb-run -a "$T"; else "$T"; fi
+
+      # Ad-hoc signature: required for plugins to load on Apple Silicon Macs
+      - name: Verify universal binary and sign (macOS)
+        if: runner.os == 'macOS'
+        run: |
+          cd build/Prostor_artefacts/Release
+          M="../../ProstorMidi_artefacts/Release/AU/PROSTOR MIDI.component"
+          for b in VST3/PROSTOR.vst3/Contents/MacOS/PROSTOR AU/PROSTOR.component/Contents/MacOS/PROSTOR \
+                   Standalone/PROSTOR.app/Contents/MacOS/PROSTOR "$M/Contents/MacOS/PROSTOR MIDI"; do
+            archs=$(lipo -archs "$b")
+            echo "::notice title=Architectures::$b -> $archs"
+            case "$archs" in *arm64*) ;; *) echo "::error::$b has no arm64 code"; exit 1;; esac
+            case "$archs" in *x86_64*) ;; *) echo "::error::$b has no x86_64 code"; exit 1;; esac
+          done
+          codesign --force --deep --sign - VST3/PROSTOR.vst3
+          codesign --force --deep --sign - AU/PROSTOR.component
+          codesign --force --deep --sign - Standalone/PROSTOR.app
+          codesign --force --deep --sign - "$M"
+          codesign --verify --deep --strict VST3/PROSTOR.vst3 AU/PROSTOR.component Standalone/PROSTOR.app "$M"
+
+      # Apple's Audio Unit validator: the same check Logic Pro runs when it scans plugins
+      - name: auval (macOS)
+        if: runner.os == 'macOS'
+        run: |
+          mkdir -p ~/Library/Audio/Plug-Ins/Components
+          cp -R build/Prostor_artefacts/Release/AU/PROSTOR.component ~/Library/Audio/Plug-Ins/Components/
+          cp -R "build/ProstorMidi_artefacts/Release/AU/PROSTOR MIDI.component" ~/Library/Audio/Plug-Ins/Components/
+          killall -9 AudioComponentRegistrar || true
+          auval -a | grep -i prsa || true
+          auval -strict -v aufx Prst Prsa     # PROSTOR? (Audio FX)
+          auval -strict -v aumf Prs2 Prsa     # PROSTOR? MIDI (MIDI-controlled effect)
+
+      # Tracktion pluginval, strictest level
+      - name: pluginval
+        shell: bash
+        run: |
+          case "$RUNNER_OS" in
+            Windows) Z=pluginval_Windows.zip ;;
+            macOS)   Z=pluginval_macOS.zip ;;
+            Linux)   Z=pluginval_Linux.zip ;;
+          esac
+          mkdir -p pv && cd pv
+          curl -sSL -o pv.zip "https://github.com/Tracktion/pluginval/releases/latest/download/$Z"
+          cmake -E tar xf pv.zip
+          case "$RUNNER_OS" in
+            Windows) PV=./pluginval.exe ;;
+            macOS)   PV=./pluginval.app/Contents/MacOS/pluginval ;;
+            Linux)   PV="xvfb-run -a ./pluginval" ;;
+          esac
+          $PV --strictness-level 10 --validate-in-process --timeout-ms 600000 \
+              --validate "$GITHUB_WORKSPACE/build/Prostor_artefacts/Release/VST3/PROSTOR.vst3"
+
+      # ---------------------------------------------------------------- package
+      - name: Collect files
+        shell: bash
+        run: |
+          mkdir -p dist
+          cp -R build/Prostor_artefacts/Release/VST3/PROSTOR.vst3 dist/
+          if [ -d build/Prostor_artefacts/Release/AU ]; then cp -R build/Prostor_artefacts/Release/AU/PROSTOR.component dist/; fi
+          if [ -d build/ProstorMidi_artefacts/Release/AU ]; then cp -R "build/ProstorMidi_artefacts/Release/AU/PROSTOR MIDI.component" dist/; fi
+          cp -R build/Prostor_artefacts/Release/Standalone/* dist/
+          cp INSTALL.md dist/
+
+      - name: Windows installer (Inno Setup)
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
           $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
           if (!(Test-Path $iscc)) { choco install innosetup -y --no-progress }
-          $src = Join-Path $PWD "dist\PROSTOR-Windows"
-          & $iscc "/DSrcDir=$src" "/DOutDir=$src" "packaging\windows\prostor.iss"
+          $src = Join-Path $PWD "dist"
+          & $iscc "/DSrcDir=$src" "/DOutDir=$PWD\installer" "packaging\windows\prostor.iss"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          Get-Item "$src\PROSTOR-Setup-Windows.exe"
+          Copy-Item "installer\PROSTOR-Setup-Windows.exe" "dist\"
+
+      - name: Upload
+        uses: actions/upload-artifact@v4
+        with:
+          name: PROSTOR-${{ matrix.name }}
+          path: dist
 
       - name: Upload Windows installer
         if: runner.os == 'Windows'
         uses: actions/upload-artifact@v4
         with:
           name: PROSTOR-Windows-Installer
-          path: dist/PROSTOR-Windows/PROSTOR-Setup-Windows.exe
-
-      - name: Sign (ad-hoc) and verify universal binaries (macOS)
-        if: runner.os == 'macOS'
-        run: |
-          cd "dist/PROSTOR-${{ matrix.name }}"
-          for b in PROSTOR.vst3 PROSTOR.component PROSTOR.app; do
-            codesign --force --deep --sign - "$b"
-          done
-          lipo -info PROSTOR.vst3/Contents/MacOS/PROSTOR
-          lipo -info PROSTOR.component/Contents/MacOS/PROSTOR
-          lipo -info PROSTOR.app/Contents/MacOS/PROSTOR
-
-      - name: Zip
-        shell: bash
-        run: |
-          cd dist
-          if [ "$RUNNER_OS" = "Windows" ]; then 7z a "PROSTOR-${{ matrix.name }}.zip" "PROSTOR-${{ matrix.name }}" >/dev/null;
-          elif [ "$RUNNER_OS" = "macOS" ]; then ditto -c -k --keepParent "PROSTOR-${{ matrix.name }}" "PROSTOR-${{ matrix.name }}.zip";
-          else zip -qry "PROSTOR-${{ matrix.name }}.zip" "PROSTOR-${{ matrix.name }}"; fi
-
-      - uses: actions/upload-artifact@v4
-        with:
-          name: PROSTOR-${{ matrix.name }}
-          path: dist/PROSTOR-${{ matrix.name }}.zip
-
-      - name: Attach to GitHub Release (tags v*)
-        if: startsWith(github.ref, 'refs/tags/v')
-        uses: softprops/action-gh-release@v2
-        with:
-          files: dist/PROSTOR-${{ matrix.name }}.zip
+          path: installer/PROSTOR-Setup-Windows.exe

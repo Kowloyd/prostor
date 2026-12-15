@@ -11,8 +11,8 @@
 [Setup]
 AppId={{6E1F3A2B-8C4D-4F5E-9A7B-51C0DE0F3A51}
 AppName=PROSTOR?
-AppVersion=1.0.0
-AppVerName=PROSTOR? 1.0.0
+AppVersion=1.1.0
+AppVerName=PROSTOR? 1.1.0
 AppPublisher=fiftyONE3
 DefaultDirName={autopf}\fiftyONE3\PROSTOR
 DefaultGroupName=PROSTOR

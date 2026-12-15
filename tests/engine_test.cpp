@@ -5,6 +5,7 @@
 #include <cstring>
 #include <string>
 #include <xmmintrin.h>
+#include <functional>
 
 using namespace prostor;
 
@@ -119,6 +120,125 @@ int main (int argc, char** argv)
             Result x = run (q, fs, 5.0f);
             std::printf ("  dyn %d rms %.4f %s\n", d, x.rmsWet, x.finite ? "OK" : "FAIL");
             if (! x.finite) ++failures;
+        }
+    }
+
+
+    // ======================= v1.1 additions =======================
+    {
+        const int fs = 48000;
+        auto render = [&] (Params p, int seconds, std::function<void (int, float&, float&)> gen,
+                           std::function<void (int, Params&)> automate,
+                           std::vector<float>& outL, std::vector<float>& outR)
+        {
+            Engine e; e.setParams (p); e.prepare (fs);
+            const int total = seconds * fs, block = 128;
+            outL.assign ((size_t) total, 0.0f); outR.assign ((size_t) total, 0.0f);
+            float L[block], R[block];
+            for (int pos = 0; pos < total; pos += block)
+            {
+                const int n = std::min (block, total - pos);
+                for (int i = 0; i < n; ++i) gen (pos + i, L[i], R[i]);
+                if (automate) { automate (pos, p); e.setParams (p); }
+                e.process (L, R, n);
+                for (int i = 0; i < n; ++i) { outL[(size_t) (pos + i)] = L[i]; outR[(size_t) (pos + i)] = R[i]; }
+            }
+        };
+        auto rmsOf = [] (const std::vector<float>& v, size_t a, size_t b)
+        {
+            double s = 0; for (size_t i = a; i < b; ++i) s += (double) v[i] * v[i];
+            return std::sqrt (s / (double) std::max<size_t> (1, b - a));
+        };
+        auto check = [&] (bool ok, const char* what) { std::printf ("  %-60s %s\n", what, ok ? "OK" : "FAIL"); if (! ok) ++failures; };
+        Rng rng;
+        std::vector<float> a, b, c, d;
+        std::printf ("== v1.1: mono/stereo, filters, sync range, bypass ==\n");
+
+        // --- MONO: identical L/R; loudness close to stereo for a mono guitar
+        auto guitar = [&] (int i, float& l, float& r) { l = r = source (i, fs, rng); };
+        for (int m = 0; m < NumModes; ++m)
+        {
+            Params p; p.mode = m; p.blend = 1.0f; p.stereo = false;   // wet only: the part MONO changes
+            render (p, 6, guitar, nullptr, a, b);
+            float maxDiff = 0; for (size_t i = 0; i < a.size(); ++i) maxDiff = std::max (maxDiff, std::abs (a[i] - b[i]));
+            p.stereo = true;
+            render (p, 6, guitar, nullptr, c, d);
+            const double monoLvl = rmsOf (a, 0, a.size()), stLvl = 0.5 * (rmsOf (c, 0, c.size()) + rmsOf (d, 0, d.size()));
+            const double diffDb = 20.0 * std::log10 (monoLvl / stLvl);
+            char msg[160]; std::snprintf (msg, sizeof msg, "MONO %-9s L==R (max diff %.1e), wet level vs stereo %+.2f dB", Engine::modeName (m), maxDiff, diffDb);
+            check (maxDiff < 1e-6f && std::abs (diffDb) < 0.3, msg);
+        }
+
+        // --- STEREO: a hard-left dry signal stays left (no dry leakage) at blend 0
+        {
+            Params p; p.blend = 0.0f;
+            render (p, 2, [&] (int i, float& l, float& r) { l = source (i, fs, rng); r = 0.0f; }, nullptr, a, b);
+            check (rmsOf (b, 0, b.size()) < 1e-7, "STEREO: no dry leakage between channels");
+        }
+
+        // --- BLEND 0 = bit-identical input
+        {
+            Params p; p.blend = 0.0f;
+            std::vector<float> in ((size_t) fs * 2);
+            render (p, 2, [&] (int i, float& l, float& r) { in[(size_t) i] = l = r = source (i, fs, rng); }, nullptr, a, b);
+            float md = 0; for (size_t i = 0; i < a.size(); ++i) md = std::max (md, std::abs (a[i] - in[i]));
+            check (md == 0.0f, "BLEND 0: output bit-identical to input");
+        }
+
+        // --- MONO <-> STEREO switching: no level jump in the dry path
+        {
+            Params p; p.blend = 0.0f;
+            render (p, 3, [&] (int i, float& l, float& r) { l = 0.3f * std::sin (kTwoPi * 220.0f * i / fs); r = 0.3f * std::sin (kTwoPi * 330.0f * i / fs); },
+                    [&] (int pos, Params& q) { q.stereo = ((pos / (fs / 2)) % 2) == 0; }, a, b);
+            float jump = 0; for (size_t i = 1; i < a.size(); ++i) jump = std::max (jump, std::abs (a[i] - a[i - 1]));
+            // a 220/330 Hz sine at 0.3 changes at most ~0.013 per sample; a click would be far larger
+            check (jump < 0.03f, "MONO/STEREO switching is click-free");
+        }
+
+        // --- LO CUT / HI CUT on the wet signal
+        auto sineLevel = [&] (float hz, float lo, float hi)
+        {
+            Params p; p.mode = Room; p.blend = 1.0f; p.decay = 0.3f; p.loCutHz = lo; p.hiCutHz = hi; p.mod = 0.0f;
+            render (p, 3, [&] (int i, float& l, float& r) { l = r = 0.2f * std::sin (kTwoPi * hz * i / fs); }, nullptr, a, b);
+            return rmsOf (a, (size_t) fs, a.size());
+        };
+        {
+            const double off100 = sineLevel (100.0f, 20.0f, 20000.0f), cut100 = sineLevel (100.0f, 1000.0f, 20000.0f);
+            const double off8k = sineLevel (8000.0f, 20.0f, 20000.0f), cut8k = sineLevel (8000.0f, 20.0f, 1000.0f);
+            const double a1 = 20 * std::log10 (off100 / cut100), a2 = 20 * std::log10 (off8k / cut8k);
+            char msg[120];
+            std::snprintf (msg, sizeof msg, "LO CUT 1 kHz attenuates 100 Hz by %.1f dB (> 30)", a1); check (a1 > 30.0, msg);
+            std::snprintf (msg, sizeof msg, "HI CUT 1 kHz attenuates 8 kHz by %.1f dB (> 30)", a2);  check (a2 > 30.0, msg);
+            const double mid1 = sineLevel (1000.0f, 20.0f, 20000.0f), mid2 = sineLevel (1000.0f, 21.0f, 19900.0f);
+            check (std::abs (20 * std::log10 (mid1 / mid2)) < 0.1, "LO/HI CUT at OFF are transparent at 1 kHz");
+        }
+        {
+            Params p; p.blend = 1.0f; p.mode = Hall;
+            render (p, 4, guitar, [&] (int pos, Params& q)
+                    { const float t = (float) pos / fs; q.loCutHz = 20.0f + 900.0f * (0.5f + 0.5f * std::sin (t * 3.0f));
+                      q.hiCutHz = 1200.0f + 18000.0f * (0.5f + 0.5f * std::cos (t * 2.3f)); }, a, b);
+            bool finite = true; float pk = 0; for (float v : a) { finite &= std::isfinite (v); pk = std::max (pk, std::abs (v)); }
+            check (finite && pk < 1.5f, "LO/HI CUT sweeping during playback: stable");
+        }
+
+        // --- delay range for tempo sync: 3.5 s echo arrives on time
+        {
+            Params p; p.blend = 1.0f; p.balance = 1.0f; p.feedback = 0.0f; p.delayMs = 3500.0f;
+            render (p, 5, [&] (int i, float& l, float& r) { l = r = (i < 48) ? 0.8f : 0.0f; }, nullptr, a, b);
+            size_t peakAt = 0; float pk = 0;
+            for (size_t i = (size_t) fs; i < a.size(); ++i) if (std::abs (a[i]) > pk) { pk = std::abs (a[i]); peakAt = i; }
+            const double ms = 1000.0 * (double) peakAt / fs;
+            char msg[120]; std::snprintf (msg, sizeof msg, "Delay 3500 ms (sync range) echo at %.1f ms", ms);
+            check (std::abs (ms - 3500.0) < 3.0, msg);
+        }
+
+        // --- mode switch during a bypass fade: no jump
+        {
+            Params p; p.blend = 0.5f;
+            render (p, 3, [&] (int i, float& l, float& r) { l = r = 0.3f * std::sin (kTwoPi * 220.0f * i / fs); },
+                    [&] (int pos, Params& q) { if (pos >= fs) q.bypass = true; if (pos >= fs + 128) q.mode = Plate; }, a, b);
+            float jump = 0; for (size_t i = (size_t) fs - 10; i < (size_t) fs + 4000; ++i) jump = std::max (jump, std::abs (a[i] - a[i - 1]));
+            check (jump < 0.05f, "Mode change during bypass fade: click-free");
         }
     }
 
